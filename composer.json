@@ -1,0 +1,26 @@
+{
+    "name": "ringwillow/ringwillow",
+    "description": "Official Ringwillow SDK for PHP: phone numbers, call flows, AI voice, texting and signed webhooks.",
+    "type": "library",
+    "license": "MIT",
+    "homepage": "https://ringwillow.com/docs/sdks",
+    "authors": [
+        {
+            "name": "O2A2 LLC"
+        }
+    ],
+    "require": {
+        "php": ">=8.1",
+        "ext-curl": "*",
+        "ext-json": "*"
+    },
+    "autoload": {
+        "psr-4": {
+            "Ringwillow\\": "src/"
+        }
+    },
+    "support": {
+        "docs": "https://ringwillow.com/docs/sdks",
+        "source": "https://github.com/ringwillow/ringwillow-php"
+    }
+}
