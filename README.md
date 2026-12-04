@@ -5,7 +5,6 @@ Official SDK for [Ringwillow](https://ringwillow.com): phone numbers, call flows
 ## Install
 
 ```sh
-composer config repositories.ringwillow composer https://ringwillow.com/composer
 composer require ringwillow/ringwillow
 ```
 
