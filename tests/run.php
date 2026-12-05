@@ -27,4 +27,22 @@ check($seen[1][3] === '{"to":"+15555550123","body":"hi"}', 'body');
 $rw->calls->list(['limit' => 5, 'q' => 'oil change']);
 check(end($seen)[1] === 'https://h/api/v1/calls?limit=5&q=oil%20change', 'query ' . end($seen)[1]);
 try { $rw->calls->get('missing'); check(false, 'no throw'); } catch (RingwillowException $e) { check($e->status === 404 && $e->getMessage() === 'Not found', '404'); }
+$seen = [];
+$rw = new Client('rw_live_x', 'https://h/api/v1', transport: function ($m, $u, $h, $b) use (&$seen) {
+    $seen[] = $h;
+    if (count($seen) === 1) return [503, ['retry-after' => '0'], ''];
+    if (str_ends_with($u, '/bad')) return [400, [], '{"message":"URL must be https","code":"invalid_field","field":"url","requestId":"req_1"}'];
+    return [200, [], '{}'];
+});
+$rw->messages->send(['to' => '+15555550123', 'body' => 'hi']);
+check(!empty($seen[0]['Idempotency-Key']) && $seen[0]['Idempotency-Key'] === $seen[1]['Idempotency-Key'], 'idem reused');
+$rw->messages->send(['to' => '+1', 'body' => 'x'], ['idempotency_key' => 'job-42']);
+check(end($seen)['Idempotency-Key'] === 'job-42', 'custom key');
+$rw->calls->list();
+check(!isset(end($seen)['Idempotency-Key']), 'GET no key');
+try { $rw->request('POST', '/bad', []); check(false, 'no throw'); } catch (RingwillowException $e) {
+    check($e->errorCode === 'invalid_field' && $e->field === 'url' && $e->requestId === 'req_1' && $e->getMessage() === 'URL must be https', 'error fields');
+}
+check(Webhook::verify($secret, $header . ',v1=00ff', $body, 0), 'rotation 1');
+check(Webhook::verify($secret, 't=1700000000,v1=00ff,' . explode(',', $header)[1], $body, 0), 'rotation 2');
 echo "ok\n";

@@ -9,7 +9,7 @@ namespace Ringwillow;
 
 final class Client
 {
-    public const VERSION = '1.0.1';
+    public const VERSION = '1.1.0';
     public const DEFAULT_BASE_URL = 'https://api.ringwillow.com/api/v1';
 
     public readonly string $baseUrl;
@@ -22,6 +22,7 @@ final class Client
     public readonly Resource $registration;
     public readonly Resource $agents;
     public readonly Resource $actions;
+    public readonly Resource $integration;
     private string $key;
     /** @var callable|null fn(string $method, string $url, array $headers, ?string $body): array{int, array, string} */
     private $transport;
@@ -51,13 +52,27 @@ final class Client
         $this->messages = new Resource([
             'list' => fn (array $p = []) => $this->request('GET', '/messages', null, $p),
             // Needs approved texting (10DLC) and credit; 409 if the contact replied STOP.
-            'send' => fn (array $p) => $this->request('POST', '/messages', $p),
+            // Options: ['idempotency_key' => 'order-1042-ready'].
+            'send' => fn (array $p, array $o = []) => $this->request('POST', '/messages', $p, [], $o['idempotency_key'] ?? null),
         ]);
         $this->webhooks = new Resource([
             'list' => fn () => $this->request('GET', '/webhooks'),
             // Returns ['endpoint' => [...], 'secret' => 'whsec_…']; the secret is shown once.
             'create' => fn (array $p) => $this->request('POST', '/webhooks', $p),
+            // ['url' => …, 'events' => […], 'description' => …, 'active' => true|false]
+            'update' => fn (string $wid, array $p) => $this->request('PATCH', '/webhooks/' . $id($wid), $p),
             'delete' => fn (string $wid) => $this->request('DELETE', '/webhooks/' . $id($wid)),
+            // Sends one signed test event now and reports the answer.
+            'test' => fn (string $wid, string $event = 'ping') => $this->request('POST', '/webhooks/' . $id($wid) . '/test', ['event' => $event]),
+            // Delivery log: ['data' => [...], 'nextCursor' => '…']. $p: status, event, before, limit.
+            'deliveries' => fn (string $wid, array $p = []) => $this->request('GET', '/webhooks/' . $id($wid) . '/deliveries', null, $p),
+            'replay' => fn (string $wid, int $did) => $this->request('POST', '/webhooks/' . $id($wid) . '/deliveries/' . $did . '/replay'),
+            'replayFailed' => fn (string $wid, ?string $since = null) => $this->request('POST', '/webhooks/' . $id($wid) . '/replay', $since ? ['since' => $since] : new \stdClass()),
+            'rotateSecret' => fn (string $wid, int $graceHours = 24) => $this->request('POST', '/webhooks/' . $id($wid) . '/rotate-secret', ['graceHours' => $graceHours]),
+        ]);
+        $this->integration = new Resource([
+            'health' => fn () => $this->request('GET', '/integration/health'),
+            'check' => fn () => $this->request('POST', '/integration/health/check'),
         ]);
         $this->registration = new Resource(['get' => fn () => $this->request('GET', '/registration')]);
         $this->agents = new Resource([
@@ -67,9 +82,13 @@ final class Client
         $this->actions = new Resource(['list' => fn () => $this->request('GET', '/actions')]);
     }
 
-    /** Any endpoint: $rw->request('GET', '/agents'). */
-    public function request(string $method, string $path, mixed $body = null, array $query = []): mixed
+    /**
+     * Any endpoint: $rw->request('GET', '/agents'). Writes carry an Idempotency-Key (a new UUID unless you pass one),
+     * reused across retries; 429, 5xx and network errors retry with backoff and jitter.
+     */
+    public function request(string $method, string $path, mixed $body = null, array $query = [], ?string $idempotencyKey = null): mixed
     {
+        $method = strtoupper($method);
         $query = array_filter($query, static fn ($v) => $v !== null && $v !== '');
         $url = $this->baseUrl . '/' . ltrim($path, '/') . ($query ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : '');
         $payload = $body === null ? null : json_encode($body, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES);
@@ -77,19 +96,52 @@ final class Client
         if ($payload !== null) {
             $headers['Content-Type'] = 'application/json';
         }
+        if ($method !== 'GET' && $method !== 'HEAD') {
+            $headers['Idempotency-Key'] = $idempotencyKey ?? self::uuid();
+        }
         for ($attempt = 0; ; $attempt++) {
-            [$status, $resHeaders, $raw] = ($this->transport ?? $this->curl(...))($method, $url, $headers, $payload);
+            try {
+                [$status, $resHeaders, $raw] = ($this->transport ?? $this->curl(...))($method, $url, $headers, $payload);
+            } catch (RingwillowException $e) {
+                if ($e->status === 0 && $attempt < $this->maxRetries) {
+                    usleep(self::backoffMicros($attempt));
+                    continue;
+                }
+                throw $e;
+            }
             $ra = isset($resHeaders['retry-after']) && ctype_digit($resHeaders['retry-after']) ? (int) $resHeaders['retry-after'] : null;
-            if ($status === 429 && $attempt < $this->maxRetries) {
-                sleep(min($ra ?? 1, 30));
+            if (($status === 429 || $status >= 500 || ($status === 409 && $ra !== null)) && $attempt < $this->maxRetries) {
+                $ra !== null ? sleep(min($ra, 30)) : usleep(self::backoffMicros($attempt));
                 continue;
             }
             $data = $raw === '' ? null : json_decode($raw, true);
             if ($status >= 300) {
-                throw new RingwillowException(is_array($data) && isset($data['error']) ? (string) $data['error'] : $raw, $status, $ra);
+                $d = is_array($data) ? $data : [];
+                throw new RingwillowException(
+                    (string) ($d['message'] ?? $d['error'] ?? $raw),
+                    $status,
+                    $ra,
+                    (string) ($d['code'] ?? ''),
+                    isset($d['field']) ? (string) $d['field'] : null,
+                    isset($d['requestId']) ? (string) $d['requestId'] : ($resHeaders['x-request-id'] ?? null),
+                );
             }
             return $data;
         }
+    }
+
+    /** 0.5 s, 1 s, 2 s … capped at 8 s, times 0.5–1 (jitter). */
+    private static function backoffMicros(int $attempt): int
+    {
+        return (int) (min(500000 * (2 ** $attempt), 8000000) * (0.5 + mt_rand() / mt_getrandmax() / 2));
+    }
+
+    private static function uuid(): string
+    {
+        $b = random_bytes(16);
+        $b[6] = chr(ord($b[6]) & 0x0f | 0x40);
+        $b[8] = chr(ord($b[8]) & 0x3f | 0x80);
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($b), 4));
     }
 
     /** @return array{int, array<string,string>, string} */
